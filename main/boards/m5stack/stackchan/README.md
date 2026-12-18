@@ -1,5 +1,7 @@
 # StackChan 使用说明
 
+> [StackChan × 心潮实施指南](../../../../docs/stackchan-antigravity.md) · 自建服务、记忆读写、ElevenLabs v4 和真机验收。
+
 StackChan 是石川真也（Shinya Ishikawa）开源的桌面机器人，M5Stack 以 K151 / K151-R 出货，
 底座带一对 Feetech SCS 串行总线伺服作脖子。它跑在 M5Stack CoreS3 上，所以音频编解码直接复用
 隔壁 `m5stack/core-s3/cores3_audio_codec.cc`，没有再抄一份。

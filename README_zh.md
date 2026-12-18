@@ -1,5 +1,7 @@
 # An MCP-based Chatbot
 
+> **StackChan 接入设计** · [Antigravity 实施指南](docs/stackchan-antigravity.md) 涵盖 K151 / K151-R 自建语音、心潮共享记忆与 ElevenLabs v4 播报。
+
 （中文 | [English](README.md) | [日本語](README_ja.md)）
 
 ## 介绍

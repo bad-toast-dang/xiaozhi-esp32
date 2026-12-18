@@ -1,5 +1,7 @@
 # An MCP-based Chatbot
 
+> **StackChan integration design** · [Antigravity guide (中文)](docs/stackchan-antigravity.md) covers self-hosted voice, shared memory and ElevenLabs v4 for K151 / K151-R.
+
 (English | [中文](README_zh.md) | [日本語](README_ja.md))
 
 ## Introduction
