@@ -713,6 +713,12 @@ void Application::InitializeProtocol() {
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
+            auto kind = cJSON_GetObjectItem(root, "kind");
+            if (cJSON_IsString(kind)) {
+                Schedule([kind_str = std::string(kind->valuestring)]() {
+                    Board::GetInstance().OnTurnKindEvent(kind_str.c_str());
+                });
+            }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");
             if (cJSON_IsObject(payload)) {
@@ -1031,7 +1037,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 }
 
 void Application::HandleStateChangedEvent() {
+    DeviceState old_state = last_handled_state_;
     DeviceState new_state = state_machine_.GetState();
+    last_handled_state_ = new_state;
     clock_ticks_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
@@ -1041,6 +1049,7 @@ void Application::HandleStateChangedEvent() {
     auto display = board.GetDisplay();
     auto led = board.GetLed();
     led->OnStateChanged();
+    board.OnDeviceStateChanged(old_state, new_state);
 
     switch (new_state) {
         case kDeviceStateUnknown:

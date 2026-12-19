@@ -15,6 +15,7 @@
 #include "backlight.h"
 #include "camera.h"
 #include "assets.h"
+#include "device_state.h"
 
 /**
  * Network events for unified callback
@@ -87,6 +88,11 @@ public:
     virtual std::string GetSystemInfoJson();
     static const char* ResetReasonName(esp_reset_reason_t reason);
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;
+    virtual void OnDeviceStateChanged(DeviceState old_state, DeviceState new_state) {
+        (void)old_state;
+        (void)new_state;
+    }
+    virtual void OnTurnKindEvent(const char* kind) { (void)kind; }
     virtual std::string GetBoardJson() = 0;
     virtual std::string GetDeviceStatusJson() = 0;
 };

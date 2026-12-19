@@ -16,6 +16,7 @@
 #include <esp_timer.h>
 #include "esp_video.h"
 #include <cmath>           // lroundf, for the neck easing in ServoNeck::Advance
+#include <cstring>
 #include "feetech_scs.h"   // the MIT SCS bus driver
 #include "mcp_server.h"    // the device-side tool surface
 #include <atomic>          // the power-save pin, written by tool calls and read on app tasks
@@ -632,6 +633,15 @@ private:
     // still talk.
     ServoNeck* neck_ = nullptr;
     TaskHandle_t neck_task_ = nullptr;
+    esp_timer_handle_t nod_timer_ = nullptr;
+    std::atomic<uint32_t> nod_generation_{0};
+
+    static constexpr int NOD_PITCH_OFFSET_DEG = 10;
+    static constexpr uint32_t NOD_UP_DURATION_MS = 180;
+    static constexpr uint32_t NOD_RETURN_DURATION_MS = 220;
+    static constexpr uint64_t NOD_HOLD_US = 220ULL * 1000ULL;
+    static constexpr uint32_t POSE_WAKE_DURATION_MS = 350;
+    static constexpr uint32_t POSE_RESET_DURATION_MS = 450;
     // Display*, not LcdDisplay*: in an emote build this holds an emote::EmoteDisplay, which is
     // not an LcdDisplay. Only ever read through GetDisplay(), and nothing LcdDisplay-specific is
     // called on it.
@@ -961,6 +971,69 @@ private:
     // back rather than pressing against the edge of the band.
     static int Clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+    void SetSafeEmotion(const char* preferred, const char* fallback = IDLE_FACE_REST) {
+        if (display_ == nullptr) {
+            return;
+        }
+        if (preferred != nullptr && preferred[0] != '\0' && display_->SetEmotion(preferred)) {
+            return;
+        }
+        if (fallback != nullptr && fallback[0] != '\0') {
+            display_->SetEmotion(fallback);
+        }
+    }
+
+    void CenterNeck(uint32_t duration_ms) {
+        if (neck_ == nullptr || !neck_->torque_on()) {
+            return;
+        }
+        neck_->StartMove(BOOT_INIT_YAW_DEG, BOOT_INIT_PITCH_DEG, duration_ms);
+    }
+
+    void InvalidateNod() {
+        nod_generation_.fetch_add(1, std::memory_order_acq_rel);
+        if (nod_timer_ != nullptr) {
+            esp_timer_stop(nod_timer_);
+        }
+    }
+
+    void TriggerSaveNodOnce() {
+        if (neck_ == nullptr || !neck_->torque_on()) {
+            return;
+        }
+        if (nod_timer_ == nullptr) {
+            esp_timer_create_args_t timer_args = {
+                .callback = [](void* arg) {
+                    auto* board = static_cast<StackChanBoard*>(arg);
+                    uint32_t gen = board->nod_generation_.load(std::memory_order_acquire);
+                    Application::GetInstance().Schedule([board, gen]() {
+                        if (board->nod_generation_.load(std::memory_order_acquire) == gen) {
+                            board->CenterNeck(NOD_RETURN_DURATION_MS);
+                        }
+                    });
+                },
+                .arg = this,
+                .dispatch_method = ESP_TIMER_TASK,
+                .name = "stackchan_nod",
+                .skip_unhandled_events = true,
+            };
+            if (esp_timer_create(&timer_args, &nod_timer_) != ESP_OK) {
+                nod_timer_ = nullptr;
+                return;
+            }
+        }
+        uint32_t gen = nod_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        esp_timer_stop(nod_timer_);
+        int target_pitch = Clamp(BOOT_INIT_PITCH_DEG + NOD_PITCH_OFFSET_DEG,
+                                 SAFE_PITCH_MIN, SAFE_PITCH_MAX);
+        neck_->StartMove(BOOT_INIT_YAW_DEG, target_pitch, NOD_UP_DURATION_MS);
+        if (esp_timer_start_once(nod_timer_, NOD_HOLD_US) != ESP_OK) {
+            if (nod_generation_.load(std::memory_order_acquire) == gen) {
+                CenterNeck(NOD_RETURN_DURATION_MS);
+            }
+        }
+    }
+
 
     void InitializeServoNeck() {
         neck_ = new ServoNeck();
@@ -1172,6 +1245,55 @@ public:
         InitializePy32();
         InitializeServoNeck();
         GetBacklight()->RestoreBrightness();
+    }
+
+    virtual ~StackChanBoard() {
+        InvalidateNod();
+        if (nod_timer_ != nullptr) {
+            esp_timer_delete(nod_timer_);
+            nod_timer_ = nullptr;
+        }
+    }
+
+    virtual void OnDeviceStateChanged(DeviceState old_state, DeviceState new_state) override {
+        switch (new_state) {
+            case kDeviceStateConnecting:
+                InvalidateNod();
+                CenterNeck(POSE_WAKE_DURATION_MS);
+                break;
+            case kDeviceStateListening:
+                if (old_state == kDeviceStateIdle || old_state == kDeviceStateConnecting ||
+                    old_state == kDeviceStateSpeaking) {
+                    InvalidateNod();
+                    CenterNeck(POSE_WAKE_DURATION_MS);
+                }
+                break;
+            case kDeviceStateIdle:
+            case kDeviceStateUnknown:
+            case kDeviceStateWifiConfiguring:
+            case kDeviceStateActivating:
+                InvalidateNod();
+                CenterNeck(POSE_RESET_DURATION_MS);
+                break;
+            default:
+                break;
+        }
+    }
+
+    virtual void OnTurnKindEvent(const char* kind) override {
+        if (kind == nullptr || kind[0] == '\0') {
+            return;
+        }
+        if (std::strcmp(kind, "memory_saved") == 0 || std::strcmp(kind, "memory_updated") == 0) {
+            SetSafeEmotion("happy");
+            TriggerSaveNodOnce();
+        } else if (std::strcmp(kind, "thinking") == 0 || std::strcmp(kind, "clarify") == 0) {
+            SetSafeEmotion("thinking");
+        } else if (std::strcmp(kind, "unavailable") == 0) {
+            InvalidateNod();
+            CenterNeck(POSE_RESET_DURATION_MS);
+            SetSafeEmotion("sad");
+        }
     }
 
     // Was NoLed from the base class until now, so every OnStateChanged() upstream makes went
