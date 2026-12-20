@@ -15,12 +15,13 @@ flowchart LR
     V1 <--> M[上游对话模型\nGemini / DeepSeek]
 ```
 
-### 为什么「自建语音主机」必须连 Tailscale？
-- **StackChan ESP32 硬件本身不能运行 Tailscale 客户端**，它只能通过家里 Wi-Fi 访问同一局域网下的自建语音主机（`http://<自建机局域网IP>:8003/xiaozhi/ota/` 与 `ws://<自建机局域网IP>:8000/xiaozhi/v1/`）。
-- **自建语音主机（以及它背后的 `stackchan-bridge.mjs`）必须连入同一个 Tailscale Tailnet**，原因有三点：
+### 为什么「自建语音主机」与 StackChan 背后服务必须连 Tailscale？
+- **StackChan ESP32 真机硬件本身不能运行 Tailscale 客户端**：它只能通过家里 Wi-Fi 访问同一局域网下的自建语音主机（`http://<自建机局域网IP>:8003/xiaozhi/ota/` 与 `ws://<自建机局域网IP>:8000/xiaozhi/v1/`）。
+- **「自建语音主机」以及它背后的 `stackchan-bridge.mjs`（和可选 MCP 客户端）必须连入同一个 Tailscale Tailnet**，原因有四点：
   1. **连私网心潮对话网关（`:9445`）**：`aru-chat-gateway` 只监听 VPS 本机回环 `127.0.0.1:18115`，由 Tailscale Serve 在 `:9445` 代理并自动注入 `Tailscale-User-Login` 请求头鉴权。不走 Tailscale 无法通过身份校验。
-  2. **连私网米家 MCP（`:9446/mcp`）**：`oh2p-mijia-client.mjs` 通过 Tailscale 私网访问 VPS 上的米家 MCP，不暴露到公网。
-  3. **（可选）语音直接新增/更正心潮记忆**：若启用 `stackchan-bridge` 的直接写记忆能力（`POST /v1/trace` / `GET /v1/hook-bucket/dynamic`），同样建议走 Tailscale 私网访问，不要将心潮端口暴露到公网。
+  2. **连私网米家 MCP（`:9446/mcp`）与其他自建 MCP**：`oh2p-mijia-client.mjs` 以及自建服务需要调用部署在 VPS/私网上的各种 MCP 工具（米家 MCP、心潮 MCP 或其他私人 Streamable HTTP MCP）时，都通过 Tailscale 私网加密通道互访，无需把任何 MCP 端口暴露到公网。
+  3. **（可选）语音直接新增/更正心潮记忆**：若启用 `stackchan-bridge` 的直接写记忆能力（`POST /v1/trace` / `GET /v1/hook-bucket/dynamic`），同样走 Tailscale 私网访问，避免将心潮端口暴露到公网。
+  4. **远程运维与联调**：接入 Tailscale 后，你也可以从开发机直接经 Tailscale SSH / 调试端口管理另一台自建主机和新加坡 VPS。
 - *补充*：若未来 StackChan 真机与自建语音主机不在同一局域网，可在家里路由器/自建机开启 Tailscale Subnet Router，或通过已配证书的反向代理将 `8000`/`8003` 安全转发给设备。
 
 ---
