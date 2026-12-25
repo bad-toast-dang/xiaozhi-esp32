@@ -215,6 +215,8 @@ public:
         if (pitch_deg < SAFE_PITCH_MIN) pitch_deg = SAFE_PITCH_MIN;
         if (pitch_deg > SAFE_PITCH_MAX) pitch_deg = SAFE_PITCH_MAX;
         if (duration_ms == 0) duration_ms = MOTION_TICK_MS;
+        ESP_LOGI(TAG_NECK, "[NECK_DIAG] StartMove yaw=%d pitch=%d dur=%lu ready=%d torque=%d",
+                 yaw_deg, pitch_deg, (unsigned long)duration_ms, ready_ ? 1 : 0, torque_on_ ? 1 : 0);
         uint32_t now_ms = NowMs();
         xSemaphoreTake(motion_mutex_, portMAX_DELAY);
         uint64_t token = ++next_token_;
@@ -292,13 +294,19 @@ public:
         // A request arriving in this window would make the writes below stale, which is what the
         // token re-check after them is for.
         xSemaphoreTake(bus_mutex_, portMAX_DELAY);
+        int wy = 0, wp = 0;
         if (yaw_local.moving) {
-            bus_.WritePos(SERVO_YAW_ID, YawDegToPos(yaw_next), MOTION_PER_WRITE_TIME_MS, 0);
+            wy = bus_.WritePos(SERVO_YAW_ID, YawDegToPos(yaw_next), MOTION_PER_WRITE_TIME_MS, 0);
         }
         if (pitch_local.moving) {
-            bus_.WritePos(SERVO_PITCH_ID, PitchDegToPos(pitch_next), MOTION_PER_WRITE_TIME_MS, 0);
+            wp = bus_.WritePos(SERVO_PITCH_ID, PitchDegToPos(pitch_next), MOTION_PER_WRITE_TIME_MS, 0);
         }
         xSemaphoreGive(bus_mutex_);
+        static uint32_t tick_log_cnt = 0;
+        if ((tick_log_cnt++ % 10) == 0 || !yaw_moving || !pitch_moving) {
+            ESP_LOGI(TAG_NECK, "[NECK_DIAG] Tick y=%d(ret=%d) p=%d(ret=%d) mov=%d/%d",
+                     yaw_next, wy, pitch_next, wp, yaw_moving ? 1 : 0, pitch_moving ? 1 : 0);
+        }
 
         xSemaphoreTake(motion_mutex_, portMAX_DELAY);
         // Only commit if this is still the request we computed from.
