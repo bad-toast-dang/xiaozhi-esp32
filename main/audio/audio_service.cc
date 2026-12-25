@@ -161,13 +161,13 @@ void AudioService::Start() {
 #endif
 
     /* Start the opus codec task */
-    xTaskCreate(
+    xTaskCreatePinnedToCore(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
             audio_service->OpusCodecTask();
             vTaskDelete(NULL);
         },
-        "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+        "opus_codec", 2048 * 12, this, 5, &opus_codec_task_handle_, 1);
 }
 
 void AudioService::Stop() {
@@ -351,7 +351,48 @@ void AudioService::AudioOutputTask() {
         codec_->OutputData(task.pcm);
 
         /* Update the last output time */
-        last_output_time_ = std::chrono::steady_clock::now();
+        auto out_now = std::chrono::steady_clock::now();
+        {
+            static int64_t diag_prev_out_us = 0;
+            static int64_t diag_win_start_us = 0;
+            static int64_t diag_max_gap_ms = 0;
+            static uint32_t diag_pb_cnt = 0;
+            static uint32_t diag_underruns = 0;
+            int64_t now_us = esp_timer_get_time();
+            if (diag_prev_out_us > 0) {
+                int64_t gap_ms = (now_us - diag_prev_out_us) / 1000;
+                if (gap_ms > 200) {
+                    diag_prev_out_us = now_us;
+                    diag_win_start_us = now_us;
+                    diag_max_gap_ms = 0;
+                    diag_pb_cnt = 0;
+                    diag_underruns = 0;
+                } else {
+                    if (gap_ms > diag_max_gap_ms) diag_max_gap_ms = gap_ms;
+                    if (gap_ms > 85) diag_underruns++;
+                }
+            } else {
+                diag_win_start_us = now_us;
+            }
+            diag_prev_out_us = now_us;
+            diag_pb_cnt++;
+            if (now_us - diag_win_start_us >= 1000000) {
+                size_t q_dec = 0, q_pb = 0;
+                {
+                    std::lock_guard<std::mutex> ql(audio_queue_mutex_);
+                    q_dec = audio_decode_queue_.size();
+                    q_pb = audio_playback_queue_.size();
+                }
+                ESP_LOGI(TAG, "[AUDIO_DIAG] pb=%lu q_dec=%u q_pb=%u max_gap_ms=%lld over85=%lu",
+                         (unsigned long)diag_pb_cnt, (unsigned)q_dec, (unsigned)q_pb,
+                         (long long)diag_max_gap_ms, (unsigned long)diag_underruns);
+                diag_win_start_us = now_us;
+                diag_max_gap_ms = 0;
+                diag_pb_cnt = 0;
+                diag_underruns = 0;
+            }
+        }
+        last_output_time_ = out_now;
         debug_statistics_.playback_count++;
 
         bool notify_drained = false;
@@ -422,9 +463,14 @@ void AudioService::OpusCodecTask() {
                     .decoded_size = 0,
                 };
                 esp_audio_dec_info_t dec_info = {};
+                int64_t dec_t0 = esp_timer_get_time();
                 std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
                 auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
                 decoder_lock.unlock();
+                int64_t dec_ms = (esp_timer_get_time() - dec_t0) / 1000;
+                if (dec_ms > 25) {
+                    ESP_LOGW(TAG, "[AUDIO_DIAG] slow_dec=%lld ms size=%u", (long long)dec_ms, (unsigned)packet->payload.size());
+                }
                 if (ret == ESP_AUDIO_ERR_OK) {
                     task.pcm.resize(out_frame.decoded_size / sizeof(int16_t));
                     if (decoder_sample_rate_ != codec_->output_sample_rate() &&
@@ -623,6 +669,31 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
         return false;
     }
     playback_drained_notified_ = false;
+    {
+        static int64_t diag_prev_rx_us = 0;
+        static int64_t diag_rx_max_ms = 0;
+        static uint32_t diag_rx_cnt = 0;
+        int64_t now_us = esp_timer_get_time();
+        if (diag_prev_rx_us > 0) {
+            int64_t gap_ms = (now_us - diag_prev_rx_us) / 1000;
+            if (gap_ms > 300) {
+                if (diag_rx_cnt > 1) {
+                    ESP_LOGI(TAG, "[RX_DIAG] burst_end pkts=%lu max_rx_gap_ms=%lld",
+                             (unsigned long)diag_rx_cnt, (long long)diag_rx_max_ms);
+                }
+                diag_rx_cnt = 0;
+                diag_rx_max_ms = 0;
+            } else if (gap_ms > diag_rx_max_ms) {
+                diag_rx_max_ms = gap_ms;
+                if (gap_ms > 150) {
+                    ESP_LOGW(TAG, "[RX_DIAG] rx_stall_ms=%lld q_dec=%u",
+                             (long long)gap_ms, (unsigned)audio_decode_queue_.size());
+                }
+            }
+        }
+        diag_prev_rx_us = now_us;
+        diag_rx_cnt++;
+    }
     audio_decode_queue_.push_back(std::move(packet));
     audio_queue_cv_.notify_all();
     return true;
