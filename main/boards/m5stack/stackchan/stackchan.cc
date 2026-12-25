@@ -27,6 +27,64 @@
 // file with its two measured fixes. See feetech_scs_LICENSE.txt.
 using ScsBus = FeetechScs;
 
+class Ft6336 : public I2cDevice {
+public:
+    struct TouchPoint_t {
+        int num = 0;
+        int x = -1;
+        int y = -1;
+    };
+
+    Ft6336(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : I2cDevice(i2c_bus, addr) {
+        uint8_t chip_id = ReadReg(0xA3);
+        ESP_LOGI(TAG, "FT6336 chip ID: 0x%02X", chip_id);
+        read_buffer_ = new uint8_t[6]();
+    }
+
+    ~Ft6336() {
+        delete[] read_buffer_;
+    }
+
+    void UpdateTouchPoint() {
+        ReadRegs(0x02, read_buffer_, 6);
+        tp_.num = read_buffer_[0] & 0x0F;
+        tp_.x = ((read_buffer_[1] & 0x0F) << 8) | read_buffer_[2];
+        tp_.y = ((read_buffer_[3] & 0x0F) << 8) | read_buffer_[4];
+    }
+
+    const TouchPoint_t& GetTouchPoint() const {
+        return tp_;
+    }
+
+private:
+    uint8_t* read_buffer_ = nullptr;
+    TouchPoint_t tp_;
+};
+
+class Si12tHeadTouch : public I2cDevice {
+public:
+    explicit Si12tHeadTouch(i2c_master_bus_handle_t i2c_bus, uint8_t addr = 0x68)
+        : I2cDevice(i2c_bus, addr) {
+        // Initialize Si12T / TSM12-compatible CTRL2 (low nibble enables outputs) conservatively.
+        uint8_t ctrl2 = ReadReg(0x31);
+        if ((ctrl2 & 0x03) != 0x03) {
+            WriteReg(0x31, static_cast<uint8_t>(ctrl2 | 0x03));
+        }
+        ESP_LOGI(TAG, "Si12T head touch init at 0x%02X (CTRL2=0x%02X -> 0x%02X)",
+                 addr, ctrl2, ReadReg(0x31));
+    }
+
+    uint16_t ReadMask() {
+        uint8_t buf[2] = {0, 0};
+        ReadRegs(0x10, buf, 2);
+        return static_cast<uint16_t>(buf[0] | ((buf[1] & 0x0F) << 8));
+    }
+
+    uint8_t ReadRegByte(uint8_t reg) {
+        return ReadReg(reg);
+    }
+};
+
 class Pmic : public Axp2101 {
 public:
     // Power Init
@@ -656,6 +714,17 @@ private:
     Display* display_;
     EspVideo* camera_;
     PowerSaveTimer* power_save_timer_;
+    Ft6336* ft6336_ = nullptr;
+    Si12tHeadTouch* si12t_ = nullptr;
+    esp_timer_handle_t touch_timer_ = nullptr;
+    esp_timer_handle_t head_touch_timer_ = nullptr;
+    std::atomic<uint32_t> touch_count_{0};
+    std::atomic<int64_t> last_touch_us_{0};
+    std::atomic<int> last_touch_x_{-1};
+    std::atomic<int> last_touch_y_{-1};
+    std::atomic<uint16_t> last_head_mask_{0};
+    std::atomic<int> last_touch_zone_{0};     // 0=none, 1=face, 2=head
+    std::atomic<int> last_touch_gesture_{0};  // 0=none, 1=face_tap, 2=face_stroke, 3=face_long_press, 4=head_tap, 5=head_stroke
 
     void InitializePowerSaveTimer() {
         // 180 to dim, not 60. The face never stops animating - EmoteDisplay::SetPowerSaveMode is
@@ -961,6 +1030,249 @@ private:
                 }
                 return on;
             });
+
+        mcp_server.AddTool(
+            "self.touch.get_status",
+            "Latest touch interaction: zone (none|face|head), gesture "
+            "(none|face_tap|face_stroke|face_long_press|head_tap|head_stroke), "
+            "screen coordinates (x, y), head_mask, total count since boot, and age_ms.",
+            PropertyList(),
+            [this](const PropertyList&) -> ToolResult {
+                static const char* const kZones[] = {"none", "face", "head"};
+                static const char* const kNames[] = {
+                    "none", "face_tap", "face_stroke", "face_long_press", "head_tap", "head_stroke"
+                };
+                int z = last_touch_zone_.load(std::memory_order_relaxed);
+                if (z < 0 || z > 2) z = 0;
+                int g = last_touch_gesture_.load(std::memory_order_relaxed);
+                if (g < 0 || g > 5) g = 0;
+                int64_t last_us = last_touch_us_.load(std::memory_order_relaxed);
+                int64_t age_ms = last_us > 0 ? (esp_timer_get_time() - last_us) / 1000 : -1;
+                cJSON* root = cJSON_CreateObject();
+                cJSON_AddBoolToObject(root, "screen_available", ft6336_ != nullptr);
+                cJSON_AddBoolToObject(root, "head_available", si12t_ != nullptr);
+                cJSON_AddStringToObject(root, "zone", kZones[z]);
+                cJSON_AddStringToObject(root, "gesture", kNames[g]);
+                cJSON_AddNumberToObject(root, "x", last_touch_x_.load(std::memory_order_relaxed));
+                cJSON_AddNumberToObject(root, "y", last_touch_y_.load(std::memory_order_relaxed));
+                cJSON_AddNumberToObject(root, "head_mask", last_head_mask_.load(std::memory_order_relaxed));
+                cJSON_AddNumberToObject(root, "count", (double)touch_count_.load(std::memory_order_relaxed));
+                cJSON_AddNumberToObject(root, "age_ms", (double)age_ms);
+                return root;
+            });
+    }
+
+    void NotifyTouchToServer(const char* zone, const char* gesture, uint32_t count) {
+        static int64_t last_notify_us = 0;
+        int64_t now_us = esp_timer_get_time();
+        // Suppress rapid repeats so continuous petting triggers at most one voice request per window.
+        if (last_notify_us > 0 && (now_us - last_notify_us) < 4000LL * 1000LL) {
+            return;
+        }
+        auto state = Application::GetInstance().GetDeviceState();
+        if (state != kDeviceStateListening && state != kDeviceStateIdle) {
+            return;
+        }
+        last_notify_us = now_us;
+        cJSON* root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "jsonrpc", "2.0");
+        cJSON_AddStringToObject(root, "method", "notifications/touch");
+        cJSON* params = cJSON_CreateObject();
+        cJSON_AddStringToObject(params, "zone", zone);
+        cJSON_AddStringToObject(params, "gesture", gesture);
+        cJSON_AddNumberToObject(params, "count", static_cast<double>(count));
+        cJSON_AddItemToObject(root, "params", params);
+        char* raw = cJSON_PrintUnformatted(root);
+        if (raw != nullptr) {
+            std::string payload(raw);
+            cJSON_free(raw);
+            Application::GetInstance().SendMcpMessage(payload);
+        }
+        cJSON_Delete(root);
+    }
+
+    void InitializeSi12tHeadTouch() {
+        constexpr uint8_t kSi12tAddr = 0x68;
+        if (i2c_master_probe(i2c_bus_, kSi12tAddr, 50) != ESP_OK) {
+            ESP_LOGW(TAG, "Si12T head touch not found at 0x%02X; top-head sensing disabled", kSi12tAddr);
+            return;
+        }
+        si12t_ = new Si12tHeadTouch(i2c_bus_, kSi12tAddr);
+        uint16_t init_mask = si12t_->ReadMask();
+        ESP_LOGI(TAG, "Si12T initial mask=0x%03X reg0x00=0x%02X reg0x01=0x%02X",
+                 init_mask, si12t_->ReadRegByte(0x00), si12t_->ReadRegByte(0x01));
+        esp_timer_create_args_t timer_args = {
+            .callback = [](void* arg) {
+                static_cast<StackChanBoard*>(arg)->PollHeadTouch();
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "stackchan_head_touch",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&timer_args, &head_touch_timer_) == ESP_OK) {
+            esp_timer_start_periodic(head_touch_timer_, 40 * 1000);
+            ESP_LOGI(TAG, "Si12T top-head touch sensing active (40ms poll)");
+        }
+    }
+
+    void PollHeadTouch() {
+        if (si12t_ == nullptr) {
+            return;
+        }
+        static uint16_t prev_mask = 0;
+        static uint16_t start_mask = 0;
+        static bool mask_changed_during_touch = false;
+        static int64_t start_us = 0;
+        static int64_t last_react_us = 0;
+
+        uint16_t mask = si12t_->ReadMask();
+        int64_t now_us = esp_timer_get_time();
+
+        if (mask != 0 && prev_mask == 0) {
+            start_mask = mask;
+            mask_changed_during_touch = false;
+            start_us = now_us;
+            ESP_LOGI(TAG, "[HEAD_TOUCH_DIAG] down mask=0x%03X", mask);
+        } else if (mask != 0 && prev_mask != 0 && mask != start_mask) {
+            mask_changed_during_touch = true;
+            ESP_LOGI(TAG, "[HEAD_TOUCH_DIAG] move mask=0x%03X", mask);
+        } else if (mask == 0 && prev_mask != 0) {
+            int64_t dur_ms = (now_us - start_us) / 1000;
+            bool is_stroke = mask_changed_during_touch;
+            int gesture_code = is_stroke ? 5 : 4;  // head_stroke / head_tap
+            const char* gesture_name = is_stroke ? "head_stroke" : "head_tap";
+            const char* emotion = is_stroke ? "loving" : "relaxed";
+            int yaw = is_stroke ? -12 : 0;
+            int pitch = is_stroke ? 32 : 28;
+            uint32_t move_ms = is_stroke ? 420 : 320;
+
+            uint32_t cnt = ++touch_count_;
+            last_touch_us_.store(now_us, std::memory_order_relaxed);
+            last_touch_zone_.store(2, std::memory_order_relaxed);
+            last_touch_gesture_.store(gesture_code, std::memory_order_relaxed);
+            last_head_mask_.store(prev_mask, std::memory_order_relaxed);
+            ESP_LOGI(TAG, "[HEAD_TOUCH_DIAG] up gesture=%s dur=%lldms last_mask=0x%03X count=%lu",
+                     gesture_name, (long long)dur_ms, prev_mask, (unsigned long)cnt);
+
+            if (now_us - last_react_us >= 1500LL * 1000LL) {
+                last_react_us = now_us;
+                Application::GetInstance().Schedule([this, emotion, yaw, pitch, move_ms, gesture_name, cnt]() {
+                    if (power_save_timer_ != nullptr) {
+                        power_save_timer_->WakeUp();
+                    }
+                    if (auto disp = GetDisplay()) {
+                        disp->SetEmotion(emotion);
+                    }
+                    if (neck_ != nullptr && neck_->torque_on()) {
+                        neck_->StartMove(yaw, pitch, move_ms);
+                    }
+                    NotifyTouchToServer("head", gesture_name, cnt);
+                });
+            }
+        }
+        prev_mask = mask;
+    }
+
+    void InitializeFt6336Touch() {
+        constexpr uint8_t kFt6336Addr = 0x38;
+        if (i2c_master_probe(i2c_bus_, kFt6336Addr, 50) != ESP_OK) {
+            ESP_LOGW(TAG, "FT6336 touch not found at 0x%02X; touch sensing disabled", kFt6336Addr);
+            return;
+        }
+        ft6336_ = new Ft6336(i2c_bus_, kFt6336Addr);
+        esp_timer_create_args_t timer_args = {
+            .callback = [](void* arg) {
+                static_cast<StackChanBoard*>(arg)->PollTouch();
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "stackchan_touch",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&timer_args, &touch_timer_) == ESP_OK) {
+            esp_timer_start_periodic(touch_timer_, 25 * 1000);
+            ESP_LOGI(TAG, "FT6336 touch sensing active (25ms poll)");
+        }
+    }
+
+    void PollTouch() {
+        if (ft6336_ == nullptr) {
+            return;
+        }
+        static bool was_touched = false;
+        static int64_t start_us = 0;
+        static int start_x = 0, start_y = 0;
+        static int prev_x = 0, prev_y = 0;
+        static int total_dist = 0;
+        static int64_t last_react_us = 0;
+
+        ft6336_->UpdateTouchPoint();
+        const auto& tp = ft6336_->GetTouchPoint();
+        int64_t now_us = esp_timer_get_time();
+
+        if (tp.num > 0 && !was_touched) {
+            was_touched = true;
+            start_us = now_us;
+            start_x = prev_x = tp.x;
+            start_y = prev_y = tp.y;
+            total_dist = 0;
+        } else if (tp.num > 0 && was_touched) {
+            total_dist += std::abs(tp.x - prev_x) + std::abs(tp.y - prev_y);
+            prev_x = tp.x;
+            prev_y = tp.y;
+        } else if (tp.num == 0 && was_touched) {
+            was_touched = false;
+            int64_t dur_ms = (now_us - start_us) / 1000;
+            int gesture_code = 1;  // face_tap
+            const char* gesture_name = "face_tap";
+            const char* emotion = "winking";
+            int yaw = 14, pitch = 20;
+            uint32_t move_ms = 320;
+
+            if (total_dist >= 60) {
+                gesture_code = 2;
+                gesture_name = "face_stroke";
+                emotion = "happy";
+                yaw = 18;
+                pitch = 24;
+                move_ms = 400;
+            } else if (dur_ms >= 600) {
+                gesture_code = 3;
+                gesture_name = "face_long_press";
+                emotion = "embarrassed";
+                yaw = 20;
+                pitch = 10;
+                move_ms = 380;
+            }
+
+            uint32_t cnt = ++touch_count_;
+            last_touch_us_.store(now_us, std::memory_order_relaxed);
+            last_touch_zone_.store(1, std::memory_order_relaxed);
+            last_touch_x_.store(start_x, std::memory_order_relaxed);
+            last_touch_y_.store(start_y, std::memory_order_relaxed);
+            last_touch_gesture_.store(gesture_code, std::memory_order_relaxed);
+            ESP_LOGI(TAG, "[TOUCH_DIAG] zone=face gesture=%s x=%d y=%d dur=%lldms dist=%d count=%lu",
+                     gesture_name, start_x, start_y, (long long)dur_ms, total_dist, (unsigned long)cnt);
+
+            if (now_us - last_react_us < 1500LL * 1000LL) {
+                return;
+            }
+            last_react_us = now_us;
+
+            Application::GetInstance().Schedule([this, emotion, yaw, pitch, move_ms, gesture_name, cnt]() {
+                if (power_save_timer_ != nullptr) {
+                    power_save_timer_->WakeUp();
+                }
+                if (auto disp = GetDisplay()) {
+                    disp->SetEmotion(emotion);
+                }
+                if (neck_ != nullptr && neck_->torque_on()) {
+                    neck_->StartMove(yaw, pitch, move_ms);
+                }
+                NotifyTouchToServer("face", gesture_name, cnt);
+            });
+        }
     }
 
     static constexpr const char* IDLE_FACE_REST = "neutral";
@@ -1252,10 +1564,24 @@ public:
         InitializeCamera();
         InitializePy32();
         InitializeServoNeck();
+        InitializeFt6336Touch();
+        InitializeSi12tHeadTouch();
         GetBacklight()->RestoreBrightness();
     }
 
     virtual ~StackChanBoard() {
+        if (head_touch_timer_ != nullptr) {
+            esp_timer_delete(head_touch_timer_);
+            head_touch_timer_ = nullptr;
+        }
+        delete si12t_;
+        si12t_ = nullptr;
+        if (touch_timer_ != nullptr) {
+            esp_timer_delete(touch_timer_);
+            touch_timer_ = nullptr;
+        }
+        delete ft6336_;
+        ft6336_ = nullptr;
         InvalidateNod();
         if (nod_timer_ != nullptr) {
             esp_timer_delete(nod_timer_);
